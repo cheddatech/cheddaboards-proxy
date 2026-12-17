@@ -1,5 +1,5 @@
 // =====================================================
-// CheddaBoards HTTP API Proxy v1.12.0
+// CheddaBoards HTTP API Proxy v1.15.3
 // Per-Game OAuth Credentials + Time-Based Scoreboards + Archives
 // + Play Session Time Validation + Batch Achievement Unlocks
 // + End Play Sessions + Account Migration
@@ -7,6 +7,24 @@
 // + Device Code Auth Flow (RFC 8628) + QR Code Generation
 // + Skip-Validation Session Short-Circuit + 30s Board Read Cache
 // + Fan-Out Board Submit Conversion + Helpful Unknown-Route 404s
+// + Logging and outage status (v1.15.3, 2026-12-16):
+//   - one "request" log line per request, written when it FINISHES, carrying
+//     status and ms (it used to be written at the start, with neither)
+//   - one "submit" log line per score submit, the one with the result (the
+//     extra line at the start doubled every count of evt=submit)
+//   - guard_reject and route_limit_reject lines carry the game (when known)
+//     and the reason in err
+//   - a canister call that fails because the canister can't be reached
+//     (subnet upgrade, canister stopped for a deploy, network) answers
+//     503 + Retry-After, not 500, on board reads, profile reads, score
+//     submits and play-session starts. The error text is unchanged.
+// + GET /leaderboard rows carry displayName (v1.15.2, 2026-12-03), from the
+//   canister's getLeaderboardWithNames (v0.19.4); falls back to the old call
+//   on a canister that doesn't have it
+// + Account names (v1.15.1, 2026-12-03): a new linked account is only ever
+//   named from a name the player chose, never from the Google / Apple profile
+//   name or the email address; POST /auth/google and /auth/apple no longer
+//   need a game ID (the developer dashboard signs in without one)
 // + Security audit fixes (2026-10-25): verified-email-only social login,
 //   safe upgrade requests, real client IP, limits on unauthenticated routes
 // + Reject logging (2026-11-04): ip + trace on every request log line,
@@ -15,6 +33,16 @@
 //   proxy, with no canister write and no tier budget
 // + International display names (2026-11-25, canister v0.18.0): per-game
 //   opt-in, one per account, validated + NFKC-normalised here
+// + Cloud saves (2026-11-25, saves canister v0.2.0): per-player game saves
+//   for linked accounts, in their own canister. Routes live in saves.js.
+// + Display names standard (2026-11-30, canister v0.19.0): a plain display
+//   name works in every game, other scripts still need International names;
+//   board rows always carry displayName (falls back to the handle); a player
+//   with a pending display name and no handle gets a handle made from it
+// + Cloud saves in early access (2026-12-01, canister v0.19.2): the first
+//   cloud save call for a game whose developer has cloud saves switches the
+//   game on with default limits (see saves.js). Display names in any script
+//   are allowed everywhere since canister v0.19.1; help text updated.
 // =====================================================
 
 import { Actor, HttpAgent } from "@dfinity/agent";
@@ -23,6 +51,7 @@ import crypto from "crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { memStore } from "./memstore.js";
+import { createSaves } from "./saves.js";
 import { idlFactory } from "./_lib/cheddaboards_v2_backend.did.js";
 import QRCode from "qrcode";
 
@@ -32,12 +61,14 @@ import QRCode from "qrcode";
 const CANISTER_ID = process.env.CANISTER_ID;
 if (!CANISTER_ID) throw new Error("CANISTER_ID environment variable is required");
 const ICP_HOST = process.env.ICP_HOST || "https://icp-api.io";
-const API_VERSION = "1.12.0";
+// Cloud saves canister. Leave unset to switch the /saves routes off.
+const SAVES_CANISTER_ID = process.env.SAVES_CANISTER_ID || "";
+const API_VERSION = "1.15.3";
 // BUILD_STAMP changes on every edit. Hit /health after deploying: if the stamp
 // you see live doesn't match this, the deploy did NOT take effect (stale bundle
 // / cached function / wrong folder). This makes "did it actually redeploy?" a
 // one-glance check instead of guesswork.
-const BUILD_STAMP = "DISPLAY-NAMES-v1-2026-11-25";
+const BUILD_STAMP = "LOGGING-AND-503-2026-12-16";
 
 // Per-request context (origin, client IP, trace). Declared here, before the
 // first logJson call below, because logJson reads it and a const used before
@@ -173,6 +204,44 @@ function describeCanisterError(e) {
   if (code) out += ` (${code[1]})`;
   return out.replace(/\s+/g, " ").trim().slice(0, 200);
 }
+
+// OUTAGE STATUS (v1.15.3): a canister call that THROWS means we never got an
+// answer: the subnet is restarting for an upgrade (a few minutes, seen most
+// Thursdays around 13:10 UTC), the canister is stopped for a deploy, or the
+// network hiccuped. That is "try again shortly", so it answers 503 with
+// Retry-After. A 500 is kept for a bug in this file (a TypeError and friends
+// that isn't a failed fetch), so a real fault still stands out in the logs.
+function isCodeBug(e) {
+  const m = String((e && e.message) || e || "");
+  return (e instanceof TypeError || e instanceof ReferenceError || e instanceof RangeError || e instanceof SyntaxError)
+    && !/fetch failed|network|socket|ECONN|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|terminated|aborted|timed? ?out/i.test(m);
+}
+
+// Response only (the caller has already logged).
+function failStatus(e, message) {
+  return isCodeBug(e) ? error(500, message) : error(503, message, { "Retry-After": "5" });
+}
+
+// Log + response for a failed canister call. `detail` is the short IC reason,
+// so the next outage shows its cause in jsonPayload.detail.
+function canisterFailure(e, message, evt, fields = {}) {
+  logError(`[CheddaAPI] ${message}`, e, { evt, ...fields, detail: describeCanisterError(e), transient: !isCodeBug(e) });
+  return failStatus(e, message);
+}
+
+// The game a request turned out to be for, remembered on the request's own
+// context so the finishing "request" log line can carry it (an API-key
+// request only learns its game once the key is validated).
+function noteGame(gameId) {
+  const ctx = requestContext.getStore();
+  if (ctx && gameId && !ctx.game) ctx.game = gameId;
+}
+
+// API key -> game, from keys that validated. Only used to label log lines for
+// requests rejected before validation (the write guard). Keyed on a
+// fingerprint, never the key itself.
+const keyGameCache = new Map();
+const KEY_GAME_MAX_ENTRIES = 5000;
 
 // The proxy caches "this game has validation off" for SKIP_VALIDATION_TTL and
 // mints skip_validation_ tokens locally. If validation is switched ON inside
@@ -429,7 +498,7 @@ function routeLimit(scope, key, max, windowMs) {
   if (w.count <= max) return null;
   const retry = Math.max(1, Math.ceil((windowMs - (now - w.start)) / 1000));
   if (rejectLogDue(w.count - max)) {
-    logJson(`[CheddaAPI] route limit ${scope}`, { evt: "route_limit_reject", scope, key: cleanForLog(key), cap: max, rejected: w.count - max });
+    logJson(`[CheddaAPI] route limit ${scope}`, { evt: "route_limit_reject", scope, key: cleanForLog(key), cap: max, rejected: w.count - max, err: "Too many requests", ...(requestContext.getStore()?.game ? { game: cleanForLog(requestContext.getStore().game) } : {}) });
   }
   return error(429, "Too many requests. Please try again later.", { "Retry-After": String(retry) });
 }
@@ -678,6 +747,21 @@ function sanitizeNickname(raw, fallback = "Player") {
   return clean.length >= 3 ? clean : fallback;
 }
 
+// v1.15.1: the name a NEW linked account is created with. Only a name the
+// player chose counts: one sent with the sign-in request, or the in-game name
+// seeded with a device code. It is never taken from the Google / Apple profile
+// name or from the email address: that put real names and email prefixes on
+// public leaderboards without the player choosing them. With nothing chosen
+// this returns "Player", the canister's placeholder for "no name given", and
+// the canister makes a handle (SwiftOtter42). Existing accounts are untouched:
+// the canister ignores this name for an account that already exists.
+function accountNickname(...chosen) {
+  for (const c of chosen) {
+    if (typeof c === "string" && c.trim()) return sanitizeNickname(c);
+  }
+  return "Player";
+}
+
 // =====================================================
 // International Display Names (v1.12.0, canister v0.18.0)
 // =====================================================
@@ -792,6 +876,21 @@ async function intlNamesOn(actor, gameId) {
 
 // Optional display name from a Candid opt (board rows, profile). Spread into
 // the response object so games with the flag off get byte-identical JSON.
+// v1.14.0: "plain" = the characters every default game font has. Must match
+// isPlainDisplayName in the canister. Plain names need no opt-in.
+function isPlainDisplayName(name) {
+  return typeof name === "string" && /^[A-Za-z0-9 _-]+$/.test(name);
+}
+
+// A handle (3-16 of A-Z a-z 0-9 _ -) made from a display name, or null when
+// nothing usable is left. "Zoë Müller" -> "ZoeMuller". Only ever a suggestion:
+// the canister still checks it and falls back to a generated handle.
+function handleFromDisplayName(name) {
+  if (typeof name !== "string") return null;
+  const h = name.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16);
+  return h.length >= 3 && /[A-Za-z]/.test(h) ? h : null;
+}
+
 function dnField(opt) {
   return Array.isArray(opt) && opt.length && typeof opt[0] === "string" ? { displayName: opt[0] } : {};
 }
@@ -829,8 +928,9 @@ async function handleSetDisplayName(actor, userIdType, userId, gameId, body, ext
   const who = userIdType === "external" ? userId : `sess_${fp(userId)}`;
   const limited = routeLimit("dname", `${gameId}:${fp(who)}`, LIMIT_DISPLAY_NAME_PER_PLAYER_HOUR, 3600000);
   if (limited) return limited;
-  if (!(await intlNamesOn(actor, gameId))) {
-    return error(400, "International names are not enabled for this game. The developer can turn them on in the dashboard.");
+  // v1.14.0: plain names work in every game; anything else needs the opt-in.
+  if (v.value !== null && !isPlainDisplayName(v.value) && !(await intlNamesOn(actor, gameId))) {
+    return error(400, "This game only supports display names made of English letters, numbers, spaces, _ and -. The developer can turn on International names in the dashboard.");
   }
 
   try {
@@ -855,7 +955,7 @@ async function handleSetDisplayName(actor, userIdType, userId, gameId, body, ext
       return success({ displayName: v.value, nickname: null, pending: true,
         message: "Display name saved. It will appear on the leaderboard with your first score." }, extraHeaders);
     }
-    if (/not enabled/i.test(errStr)) intlNamesCache.delete(gameId);
+    if (/not enabled|only supports/i.test(errStr)) intlNamesCache.delete(gameId);
     logJson(`[CheddaAPI] display name reject game=${cleanForLog(gameId)} err="${cleanForLog(errStr)}"`, { evt: "display_name_reject", game: cleanForLog(gameId), err: cleanForLog(errStr), stage: "canister" });
     return error(userIdType === "session" ? sessionErrorStatus(errStr) : 400, errStr);
   } catch (e) {
@@ -864,10 +964,10 @@ async function handleSetDisplayName(actor, userIdType, userId, gameId, body, ext
   }
 }
 
-// The player's own display name for a profile response, or {} when the game
-// hasn't opted in (no extra canister call in that case).
+// The player's own display name for a profile response (null when they have
+// none, or it isn't plain and the game hasn't turned on International names).
+// v1.14.0: asked for every game, since plain names work everywhere.
 async function displayNameForProfile(actor, userIdType, userId, gameId) {
-  if (!(await intlNamesOn(actor, gameId))) return {};
   try {
     const r = await actor.getDisplayName(userIdType, userId, gameId);
     if (r?.ok) return { displayName: r.ok.length ? r.ok[0] : null };
@@ -1054,6 +1154,15 @@ const error = (code, message, extraHeaders = {}) =>
   respond(code, { ok: false, error: message },
           { "Cache-Control": "no-store", ...extraHeaders });
 
+// Cloud saves routes (see saves.js). Signs as the same verifier identity.
+const saves = createSaves({
+  canisterId: SAVES_CANISTER_ID,
+  mainCanisterId: CANISTER_ID, // to check whether the game's developer has cloud saves
+  host: ICP_HOST,
+  getIdentity: getVerifierIdentity,
+  respond, error, success, logJson, logError, fp, boundedSet,
+});
+
 // Dead-session canister errors must surface as 401, not 400: the SDK's
 // session_expired self-heal only listens for 401. FIX 2026-08-21: "Invalid
 // session: not found" (the post-cleanup tombstone of an expired session) was
@@ -1218,9 +1327,9 @@ async function handleGoogleAuth(actor, body, gameId) {
     return error(400, "Missing required field: idToken");
   }
   
-  if (!gameId) {
-    return error(400, "Missing game ID. Include X-Game-ID header or gameId in body.");
-  }
+  // v1.15.1: the game ID is optional. A sign-in that isn't for a game (the
+  // developer dashboard) sends none; the canister only uses it to return that
+  // game's profile alongside the session.
   
   // SECURITY 2026-10-25 (audit C1): sessions are keyed on email and not
   // scoped to a game, so accepting a developer-registered client ID let any
@@ -1253,14 +1362,14 @@ async function handleGoogleAuth(actor, body, gameId) {
     return error(401, "Google account email is not verified");
   }
   
-  const userNickname = nickname || googleUser.name || googleUser.email.split("@")[0];
+  const userNickname = accountNickname(nickname);
   
   try {
     const result = await actor.socialLoginAndGetProfile(
       googleUser.email,
-      sanitizeNickname(userNickname),
+      userNickname,
       "google",
-      gameId
+      gameId || ""
     );
     
     if (result?.ok) {
@@ -1294,9 +1403,7 @@ async function handleAppleAuth(actor, body, gameId) {
     return error(400, "Missing required field: identityToken");
   }
   
-  if (!gameId) {
-    return error(400, "Missing game ID. Include X-Game-ID header or gameId in body.");
-  }
+  // v1.15.1: the game ID is optional, see handleGoogleAuth.
   
   // SECURITY 2026-10-25 (audit C1): platform bundle ID only, see handleGoogleAuth.
   let allowedBundleId = null;
@@ -1321,26 +1428,21 @@ async function handleAppleAuth(actor, body, gameId) {
   // This used to fall back to body.user.email, which the client controls, so
   // a valid Apple token with no email claim (app didn't request the email
   // scope) plus any address in the body logged in as that address. An
-  // unverified token email is treated the same as none. Apple's first-login
-  // `user` object is still used for the display name only.
+  // unverified token email is treated the same as none.
   const email = (appleUser.email && appleUser.emailVerified)
     ? appleUser.email
     : `apple_${appleUser.sub}@privaterelay.appleid.com`;
   
-  let userNickname = nickname;
-  if (!userNickname && user?.name) {
-    userNickname = user.name.firstName || user.name.givenName || "Player";
-  }
-  if (!userNickname) {
-    userNickname = "Player";
-  }
+  // v1.15.1: Apple's first-login `user` object (the person's real first name)
+  // is no longer used as the account's public name.
+  const userNickname = accountNickname(nickname);
   
   try {
     const result = await actor.socialLoginAndGetProfile(
       email,
-      sanitizeNickname(userNickname),
+      userNickname,
       "apple",
-      gameId
+      gameId || ""
     );
     
     if (result?.ok) {
@@ -1429,8 +1531,7 @@ async function handleValidateSession(actor, sessionId) {
     
     return error(401, result?.err || "Invalid session");
   } catch (e) {
-    console.error("[Auth] Session validation error:", e);
-    return error(500, "Failed to validate session");
+    return canisterFailure(e, "Failed to validate session", "session_validate_err");
   }
 }
 
@@ -1439,6 +1540,7 @@ async function handleLogout(actor, sessionId) {
     return error(400, "Missing session token");
   }
   
+  saves.forgetSession(sessionId);
   try {
     await actor.destroySession(sessionId);
     return success({ message: "Logged out successfully" });
@@ -1495,8 +1597,7 @@ async function handleGetProfile(actor, sessionId, gameId) {
     // matched on "session" and missed "User not found".)
     return error(401, result?.err || "Session invalid");
   } catch (e) {
-    console.error("[Auth] Get profile error:", e);
-    return error(500, "Failed to fetch profile");
+    return canisterFailure(e, "Failed to fetch profile", "profile_err", gameId ? { game: cleanForLog(gameId) } : {});
   }
 }
 
@@ -1568,7 +1669,7 @@ async function handleStartPlaySession(actor, apiKey, gameId, body, rateLimit) {
   } catch (e) {
     const detail = describeCanisterError(e);
     logError("[PlaySession] Start session error", e, { evt: "session_start_err", auth: "api-key", game: cleanForLog(gameId), detail });
-    return error(500, `Failed to start play session: ${detail}`);
+    return failStatus(e, `Failed to start play session: ${detail}`);
   }
 }
 
@@ -1606,7 +1707,7 @@ async function handleStartPlaySessionBySession(actor, sessionId, gameId) {
   } catch (e) {
     const detail = describeCanisterError(e);
     logError("[PlaySession] Start session error", e, { evt: "session_start_err", auth: "oauth", game: cleanForLog(gameId), detail });
-    return error(500, `Failed to start play session: ${detail}`);
+    return failStatus(e, `Failed to start play session: ${detail}`);
   }
 }
 
@@ -1950,7 +2051,7 @@ async function handleDeviceCodeApprove(actor, body) {
       return error(401, "Google account email is not verified");
     }
     
-    const userNickname = nickname || entry.nickname || googleUser.name || googleUser.email.split("@")[0];
+    const userNickname = accountNickname(nickname, entry.nickname);
     
     try {
       const result = await actor.socialLoginAndGetProfile(
@@ -2022,7 +2123,7 @@ async function handleDeviceCodeApprove(actor, body) {
     const email = (appleUser.email && appleUser.emailVerified)
       ? appleUser.email
       : `apple_${appleUser.sub}@privaterelay.appleid.com`;
-    const userNickname = nickname || entry.nickname || "Player";
+    const userNickname = accountNickname(nickname, entry.nickname);
     
     try {
       const result = await actor.socialLoginAndGetProfile(
@@ -2110,8 +2211,8 @@ async function handleSessionSubmitScore(actor, sessionId, gameId, body) {
     return error(400, "scoreboardId, if provided, must be a non-empty string");
   }
   
-  logJson(`[CheddaAPI] POST /scores (session) game=${cleanForLog(gameId)} board=${cleanForLog(scoreboardId || "main")}`, { evt: "submit", auth: "session", game: cleanForLog(gameId), board: cleanForLog(scoreboardId || "main") });
-  
+  // v1.15.3: no log line here. Each outcome below logs one evt=submit line
+  // with its result, so counting evt=submit counts submits once.
   try {
     // Targeted submit: write to ONE named board only (no fan-out, no
     // aggregate). FIX 2026-07-10: this handler previously ignored
@@ -2137,7 +2238,10 @@ async function handleSessionSubmitScore(actor, sessionId, gameId, body) {
         logJson(`[CheddaAPI] POST /scores (session) game=${cleanForLog(gameId)} board=${cleanForLog(scoreboardId)} result=err "${cleanForLog(boardResult.err)}"`, { evt: "submit", auth: "session", game: cleanForLog(gameId), board: cleanForLog(scoreboardId), result: "err", err: cleanForLog(boardResult.err) });
         return error(sessionErrorStatus(boardResult.err), boardResult.err);
       }
-      if (!boardResult?.err) return success({ message: "Score submitted", scoreboardId });
+      if (!boardResult?.err) {
+        logJson(`[CheddaAPI] POST /scores (session) game=${cleanForLog(gameId)} board=${cleanForLog(scoreboardId)} result=ok (no message)`, { evt: "submit", auth: "session", game: cleanForLog(gameId), board: cleanForLog(scoreboardId), result: "ok" });
+        return success({ message: "Score submitted", scoreboardId });
+      }
       rememberFanOut(gameId, scoreboardId);
     }
     if (scoreboardId) {
@@ -2165,10 +2269,10 @@ async function handleSessionSubmitScore(actor, sessionId, gameId, body) {
       logJson(`[CheddaAPI] POST /scores (session) game=${cleanForLog(gameId)} board=main result=err "${cleanForLog(result.err)}"`, { evt: "submit", auth: "session", game: cleanForLog(gameId), board: "main", result: "err", err: cleanForLog(result.err) });
       return error(sessionErrorStatus(result.err), result.err);
     }
+    logJson(`[CheddaAPI] POST /scores (session) game=${cleanForLog(gameId)} board=main result=ok (no message)`, { evt: "submit", auth: "session", game: cleanForLog(gameId), board: "main", result: "ok" });
     return success({ message: "Score submitted" });
   } catch (e) {
-    logError("[Session] Submit score error", e, { evt: "submit_err", auth: "session" });
-    return error(500, "Failed to submit score");
+    return canisterFailure(e, "Failed to submit score", "submit_err", { auth: "session", game: cleanForLog(gameId), board: cleanForLog(scoreboardId || "main") });
   }
 }
 
@@ -2413,8 +2517,7 @@ async function handleListScoreboards(actor, gameId) {
       }))
     }, CACHE_BOARD_READ);
   } catch (e) {
-    console.error("[Scoreboard] List error:", e);
-    return error(500, "Failed to fetch scoreboards");
+    return canisterFailure(e, "Failed to fetch scoreboards", "board_read_err", { game: cleanForLog(gameId) });
   }
 }
 
@@ -2454,8 +2557,7 @@ async function handleGetScoreboard(actor, gameId, scoreboardId, limit) {
     
     return error(404, "Scoreboard not found");
   } catch (e) {
-    console.error("[Scoreboard] Get error:", e);
-    return error(500, "Failed to fetch scoreboard");
+    return canisterFailure(e, "Failed to fetch scoreboard", "board_read_err", { game: cleanForLog(gameId), board: cleanForLog(scoreboardId) });
   }
 }
 
@@ -2556,8 +2658,7 @@ async function handleGetPlayerRank(actor, gameId, scoreboardId, sessionId) {
       totalPlayers: entries.length,
     });
   } catch (e) {
-    console.error("[Scoreboard] Get rank error:", e);
-    return error(500, "Failed to fetch player rank");
+    return canisterFailure(e, "Failed to fetch player rank", "rank_err", { game: cleanForLog(gameId), board: cleanForLog(scoreboardId) });
   }
 }
 
@@ -2624,8 +2725,7 @@ async function handleExternalPlayerRank(actor, gameId, playerId, query, rateLimi
       totalPlayers: entries.length,
     }, headers);
   } catch (e) {
-    logError("[Rank] external rank error", e, { evt: "rank_err", game: cleanForLog(gameId), board: cleanForLog(boardId) });
-    return error(500, "Failed to fetch player rank");
+    return canisterFailure(e, "Failed to fetch player rank", "rank_err", { game: cleanForLog(gameId), board: cleanForLog(boardId) });
   }
 }
 
@@ -2752,8 +2852,7 @@ async function handleListArchives(actor, gameId, scoreboardId, query) {
       }))
     });
   } catch (e) {
-    console.error("[Archive] List error:", e);
-    return error(500, "Failed to fetch archives");
+    return canisterFailure(e, "Failed to fetch archives", "archive_read_err", { game: cleanForLog(gameId), board: cleanForLog(scoreboardId) });
   }
 }
 
@@ -2788,8 +2887,7 @@ async function handleGetLastArchive(actor, gameId, scoreboardId, limit) {
       totalEntries: archive.entries.length,
     });
   } catch (e) {
-    console.error("[Archive] Get last error:", e);
-    return error(500, "Failed to fetch last archive");
+    return canisterFailure(e, "Failed to fetch last archive", "archive_read_err", { game: cleanForLog(gameId), board: cleanForLog(scoreboardId) });
   }
 }
 
@@ -2824,8 +2922,7 @@ async function handleGetArchive(actor, archiveId, limit) {
       totalEntries: archive.entries.length,
     });
   } catch (e) {
-    console.error("[Archive] Get error:", e);
-    return error(500, "Failed to fetch archive");
+    return canisterFailure(e, "Failed to fetch archive", "archive_read_err");
   }
 }
 
@@ -2842,8 +2939,7 @@ async function handleGetArchiveStats(actor, gameId) {
       })),
     });
   } catch (e) {
-    console.error("[Archive] Stats error:", e);
-    return error(500, "Failed to fetch archive stats");
+    return canisterFailure(e, "Failed to fetch archive stats", "archive_read_err", { game: cleanForLog(gameId) });
   }
 }
 
@@ -2943,6 +3039,8 @@ async function validateApiKeyAsync(apiKey, actor, gameIdHeader = null, countsAga
       const rateCheck = checkRateLimit(apiKey, keyData.tier, countsAgainstLimit);
       if (!rateCheck.allowed) return { valid: false, error: rateCheck.error, retryAfter: rateCheck.retryAfter };
       
+      noteGame(keyData.gameId);
+      boundedSet(keyGameCache, fp(apiKey), keyData.gameId, KEY_GAME_MAX_ENTRIES);
       return { valid: true, gameId: keyData.gameId, tier: keyData.tier, rateLimit: rateCheck.remaining };
     }
     
@@ -2997,6 +3095,18 @@ async function handleExternalSubmitScore(actor, apiKey, gameId, body, rateLimit)
       usedPending = true;
     }
   }
+  // v1.14.0: no handle given but a display name is waiting: suggest a handle
+  // made from it, so the player isn't "Cool Name" on one screen and a random
+  // handle on another. A pending display name only exists for a player with
+  // no score yet, so this is their first submit; if the handle is taken or
+  // invalid the canister generates one instead.
+  if (!nickname) {
+    const pendDn = pendingDisplayNames.get(pendKey);
+    if (pendDn && Date.now() - pendDn.at < PENDING_DN_TTL_MS) {
+      const h = handleFromDisplayName(pendDn.displayName);
+      if (h) nickname = h;
+    }
+  }
   if (typeof score !== "number" || score < 0 || !Number.isFinite(score)) {
     return error(400, "score must be a non-negative number");
   }
@@ -3004,8 +3114,7 @@ async function handleExternalSubmitScore(actor, apiKey, gameId, body, rateLimit)
     return error(400, "scoreboardId, if provided, must be a non-empty string");
   }
   
-  logJson(`[CheddaAPI] POST /scores (api-key) game=${cleanForLog(gameId)} board=${cleanForLog(scoreboardId || "main")} player=${fp(playerId)}`, { evt: "submit", auth: "api-key", game: cleanForLog(gameId), board: cleanForLog(scoreboardId || "main"), player: fp(playerId) });
-  
+  // v1.15.3: no log line here, see handleSessionSubmitScore.
   try {
     // Targeted submit: write to ONE named board only (no fan-out, no aggregate).
     let fanOut = false; // scoreboardId named a fan-out board: converted to a main submit
@@ -3028,7 +3137,10 @@ async function handleExternalSubmitScore(actor, apiKey, gameId, body, rateLimit)
         invalidateSkipCacheIfRejected(gameId, playSessionToken, result.err);
         return error(400, result.err);
       }
-      if (!result?.err) return success({ message: "Score submitted", scoreboardId });
+      if (!result?.err) {
+        logJson(`[CheddaAPI] POST /scores (api-key) game=${cleanForLog(gameId)} board=${cleanForLog(scoreboardId)} player=${fp(playerId)} result=ok (no message)`, { evt: "submit", auth: "api-key", game: cleanForLog(gameId), board: cleanForLog(scoreboardId), player: fp(playerId), result: "ok" });
+        return success({ message: "Score submitted", scoreboardId });
+      }
       rememberFanOut(gameId, scoreboardId);
     }
     if (scoreboardId) {
@@ -3060,10 +3172,10 @@ async function handleExternalSubmitScore(actor, apiKey, gameId, body, rateLimit)
       invalidateSkipCacheIfRejected(gameId, playSessionToken, result.err);
       return error(400, result.err);
     }
+    logJson(`[CheddaAPI] POST /scores (api-key) game=${cleanForLog(gameId)} board=main player=${fp(playerId)} result=ok (no message)`, { evt: "submit", auth: "api-key", game: cleanForLog(gameId), board: "main", player: fp(playerId), result: "ok" });
     return success({ message: "Score submitted" });
   } catch (e) {
-    logError("[CheddaAPI] Submit score error", e, { evt: "submit_err", auth: "api-key" });
-    return error(500, "Failed to submit score");
+    return canisterFailure(e, "Failed to submit score", "submit_err", { auth: "api-key", game: cleanForLog(gameId), board: cleanForLog(scoreboardId || "main"), player: fp(playerId) });
   }
 }
 
@@ -3129,16 +3241,54 @@ async function handleExternalChangeNickname(actor, gameId, playerId, body, rateL
   }
 }
 
+// v1.15.2: getLeaderboardWithNames (canister v0.19.4) through its own small
+// actor, so the generated bindings in _lib don't have to be rebuilt for it.
+const leaderboardNamesIdl = ({ IDL }) => {
+  const SortBy = IDL.Variant({ score: IDL.Null, streak: IDL.Null });
+  return IDL.Service({
+    getLeaderboardWithNames: IDL.Func(
+      [IDL.Text, SortBy, IDL.Nat],
+      [IDL.Vec(IDL.Tuple(IDL.Text, IDL.Nat64, IDL.Nat64, IDL.Text, IDL.Opt(IDL.Text)))],
+      ["query"]
+    ),
+  });
+};
+let leaderboardNamesActor = null;
+let leaderboardNamesAgent = null;
+let leaderboardNamesRetryAt = 0;   // after a failure, use the old call until then
+
+function getLeaderboardNamesActor() {
+  if (!cachedAgent) return null;
+  if (!leaderboardNamesActor || leaderboardNamesAgent !== cachedAgent) {
+    leaderboardNamesActor = Actor.createActor(leaderboardNamesIdl, { agent: cachedAgent, canisterId: CANISTER_ID });
+    leaderboardNamesAgent = cachedAgent;
+  }
+  return leaderboardNamesActor;
+}
+
 async function handleGetLeaderboard(actor, gameId, query) {
   const sortBy = query.sort === "streak" ? { streak: null } : { score: null };
   const limit = parseLimit(query);
   
   try {
-    const results = await actor.getLeaderboard(gameId, sortBy, limit);
+    let results = null;
+    if (Date.now() >= leaderboardNamesRetryAt) {
+      try {
+        const named = getLeaderboardNamesActor();
+        if (named) results = await named.getLeaderboardWithNames(gameId, sortBy, limit);
+      } catch (e) {
+        // A canister older than v0.19.4 has no such method. Use the old call
+        // and look again in ten minutes.
+        leaderboardNamesRetryAt = Date.now() + 10 * 60 * 1000;
+        logJson("[CheddaAPI] getLeaderboardWithNames unavailable, using getLeaderboard", { evt: "leaderboard_names_fallback" });
+      }
+    }
+    if (!results) results = await actor.getLeaderboard(gameId, sortBy, limit);
     
     const leaderboard = results.map((entry, index) => ({
       rank: index + 1,
       nickname: entry[0],
+      ...dnField(entry[4]),
       score: Number(entry[1]),
       streak: Number(entry[2]),
       authType: entry[3],
@@ -3146,8 +3296,7 @@ async function handleGetLeaderboard(actor, gameId, query) {
     
     return success({ leaderboard, total: leaderboard.length }, CACHE_LEADERBOARD);
   } catch (e) {
-    logError("[CheddaAPI] Leaderboard error", e, { evt: "leaderboard_err" });
-    return error(500, "Failed to fetch leaderboard");
+    return canisterFailure(e, "Failed to fetch leaderboard", "leaderboard_err", { game: cleanForLog(gameId) });
   }
 }
 
@@ -3181,6 +3330,7 @@ async function handleGetGameInfo(actor, gameId) {
         isActive: g.isActive,
         timeValidationEnabled: g.timeValidationEnabled || false,
         internationalNames: await intlNamesOn(actor, gameId),
+        displayNames: true, // v1.14.0: plain display names work in every game
         nativeAuth: {
           googleEnabled: oauthConfig?.googleClientIds?.length > 0 || FALLBACK_GOOGLE_CLIENT_IDS.length > 0,
           appleEnabled: !!oauthConfig?.appleBundleId || !!FALLBACK_APPLE_BUNDLE_ID,
@@ -3190,7 +3340,7 @@ async function handleGetGameInfo(actor, gameId) {
     }
     return error(404, "Game not found");
   } catch (e) {
-    return error(500, "Failed to fetch game info");
+    return canisterFailure(e, "Failed to fetch game info", "game_info_err", { game: cleanForLog(gameId) });
   }
 }
 
@@ -3316,7 +3466,30 @@ export async function handler(event) {
   // them (see logContextFields).
   const ip = getClientIp(event.headers || {});
   const trace = traceFromHeaders(event.headers);
-  return requestContext.run({ origin, ip, trace }, () => handleRequest(event));
+  const ctx = { origin, ip, trace, game: null };
+  return requestContext.run(ctx, async () => {
+    const started = Date.now();
+    let res;
+    try {
+      res = await handleRequest(event);
+      return res;
+    } finally {
+      // One line per request, written at the end: status and ms included.
+      // OPTIONS preflights are skipped (no work done, and there are many).
+      if (event.httpMethod !== "OPTIONS") {
+        const path = cleanForLog(requestPath(event));
+        const status = res && res.statusCode ? res.statusCode : 500;
+        logJson(`[CheddaAPI] ${event.httpMethod} ${path} ${status}`, {
+          evt: "request", method: event.httpMethod, path, status, ms: Date.now() - started,
+          ...(ctx.game ? { game: cleanForLog(ctx.game) } : {}),
+        });
+      }
+    }
+  });
+}
+
+function requestPath(event) {
+  return String(event.path || "/").replace("/.netlify/functions/api", "").replace("/api", "") || "/";
 }
 
 async function handleRequest(event) {
@@ -3332,7 +3505,7 @@ async function handleRequest(event) {
   }
 
   const method = event.httpMethod;
-  const path = event.path.replace("/.netlify/functions/api", "").replace("/api", "") || "/";
+  const path = requestPath(event);
   const pathParts = path.split("/").filter(Boolean);
   const query = event.queryStringParameters || {};
   
@@ -3360,8 +3533,14 @@ async function handleRequest(event) {
     const nowMs = Date.now();
     if (lastWrite !== undefined && (nowMs - lastWrite) < WRITE_GUARD_WINDOW_MS) {
       const guardWho = body.playerId ? fp(body.playerId) : "session";
-      logJson(`[CheddaAPI] POST /scores guard-reject board=${cleanForLog(body.scoreboardId || "main")} player=${guardWho}`, { evt: "guard_reject", board: cleanForLog(body.scoreboardId || "main"), player: guardWho });
-      return error(400, "Please wait 2 seconds between submissions.");
+      // v1.15.3: carries the game (from the header or body, or remembered
+      // from this key's last validation) and the reason, so these can be
+      // attributed. Before, about half of all /scores 400s had neither.
+      const guardGame = (apiKey && keyGameCache.get(fp(apiKey))) || gameIdHeader || body.gameId;
+      const guardErr = "Please wait 2 seconds between submissions.";
+      noteGame(typeof guardGame === "string" ? guardGame : null);
+      logJson(`[CheddaAPI] POST /scores guard-reject game=${cleanForLog(guardGame || "?")} board=${cleanForLog(body.scoreboardId || "main")} player=${guardWho}`, { evt: "guard_reject", auth: apiKey ? "api-key" : "session", ...(typeof guardGame === "string" && guardGame ? { game: cleanForLog(guardGame) } : {}), board: cleanForLog(body.scoreboardId || "main"), player: guardWho, err: guardErr });
+      return error(400, guardErr);
     }
     writeGuardTimes.delete(guardKey);
     boundedSet(writeGuardTimes, guardKey, nowMs, WRITE_GUARD_MAX_ENTRIES, (t) => (nowMs - t) >= WRITE_GUARD_WINDOW_MS);
@@ -3374,10 +3553,10 @@ async function handleRequest(event) {
     return error(503, "Backend temporarily unavailable");
   }
   
-  // X-Game-ID logged so header-keyed reads (/leaderboard, /players/...) can be
-  // attributed per game; /games/:id/... paths already carry it in the path.
+  // v1.15.3: the "request" log line is written when the request finishes
+  // (see handler), so it can carry the status and how long it took.
   const clientIp = getClientIp(event.headers || {});
-  logJson(`[CheddaAPI] ${method} ${cleanForLog(path)}`, { evt: "request", method, path: cleanForLog(path), ...(gameIdHeader ? { game: cleanForLog(gameIdHeader) } : {}), ...(clientIp ? { ip: clientIp } : {}) });
+  noteGame(gameIdHeader || (pathParts[0] === "games" && pathParts[1] ? pathParts[1] : null));
   
   // Path-segment hygiene: reject malformed game/board IDs before they reach
   // the canister. Charset is [A-Za-z0-9_-] (mixed case allowed: older
@@ -3395,6 +3574,13 @@ async function handleRequest(event) {
   }
   
   try {
+    // =====================================================
+    // CLOUD SAVES (saves.js) - /saves and /games/:id/saves/public/...
+    // =====================================================
+
+    const savesResponse = await saves.handle({ method, pathParts, body, sessionToken, apiKey, gameIdHeader, mainActor: actor });
+    if (savesResponse) return savesResponse;
+
     // =====================================================
     // AUTH ROUTES
     // =====================================================
@@ -3711,6 +3897,7 @@ async function handleRequest(event) {
     
     if (sessionToken && !apiKey) {
       const gameId = gameIdHeader || body.gameId;
+      noteGame(typeof gameId === "string" ? gameId : null);
       
       // POST /migrate-account - Upgrade anonymous account to verified
       if (method === "POST" && pathParts[0] === "migrate-account") {
@@ -3886,8 +4073,7 @@ async function handleRequest(event) {
           }
           return error(404, result?.err || "Player not found");
         } catch (e) {
-          console.error("[API] Get external profile error:", e);
-          return error(500, "Failed to fetch player profile");
+          return canisterFailure(e, "Failed to fetch player profile", "profile_err", { game: cleanForLog(gameId) });
         }
       }
       
@@ -4115,6 +4301,7 @@ async function handleRequest(event) {
         status: "healthy",
         version: API_VERSION,
         build: BUILD_STAMP,
+        cloudSaves: saves.enabled,
         submitCaps: { ipPerMin: SUBMIT_CAP_IP_PER_MIN, playerPerHour: SUBMIT_CAP_PLAYER_PER_HOUR, pausedGames: PAUSED_GAMES.size },
         // Caller's own forwarding chain, for setting CLIENT_IP_HOPS (see getClientIp).
         clientIp: { chain: xffChain(event.headers || {}).map(cleanForLog), hops: CLIENT_IP_HOPS, resolved: clientIp },
@@ -4314,7 +4501,7 @@ async function handleRequest(event) {
             "POST /scores": "Submit score (include playSessionToken for time validation)",
             "POST /achievements": "Unlock achievement",
             "PUT /profile/nickname": "Change nickname",
-            "PUT /profile/display-name": "Set display name in any language {displayName} (null clears; game must enable International names)",
+            "PUT /profile/display-name": "Set display name in any language {displayName} (null clears)",
             "GET /leaderboard": "Get legacy leaderboard",
             "POST /migrate-account": "Upgrade anonymous account to verified {deviceId}"
           },
@@ -4324,7 +4511,7 @@ async function handleRequest(event) {
             "POST /scores": "Submit score (external)",
             "POST /achievements": "Unlock achievement {playerId, achievementId}",
             "PUT /players/:id/nickname": "Change nickname",
-            "PUT /players/:id/display-name": "Set display name in any language {displayName} (null clears; game must enable International names)",
+            "PUT /players/:id/display-name": "Set display name in any language {displayName} (null clears)",
             "GET /players/:id/profile": "Get player profile",
             "GET /scoreboards/:id/archives": "List archives",
             "GET /scoreboards/:id/archives/latest": "Get last archive"
